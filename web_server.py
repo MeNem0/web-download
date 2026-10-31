@@ -77,6 +77,7 @@ from download_playlist import download_strategies, find_ffmpeg, find_node, ytdlp
 from failure_log import FailureLog
 from fast_tags import read_track_metadata_fast
 from tag_cache import TagCache
+from mutagen.id3 import ID3, ID3NoHeaderError
 from metadata_tags import (
     VARIOUS_ARTISTS,
     apply_track_metadata,
@@ -1356,6 +1357,7 @@ def delete_library_entry(raw_path: str) -> dict[str, Any]:
             target.unlink()
     except OSError as exc:
         raise HTTPException(status_code=400, detail=f"Delete failed: {exc}") from exc
+    tag_cache.forget_under(str(target))
     return {"ok": True, "deleted": str(target)}
 
 
@@ -1960,9 +1962,23 @@ async def library_replace_audio(body: LibraryReplaceBody) -> dict[str, Any]:
     if not target.is_file() or target.suffix.lower() not in AUDIO_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Not an MP3 file")
 
-    meta = read_track_metadata(target)
-    cover = read_cover_bytes(target)
     browser = body.browser if body.browser and body.browser != "none" else None
+
+    # Keep every tag on the song (year, genre, track total, cover, ...), not
+    # just the ones the editor shows. They are written onto the new audio
+    # before it replaces the old file, so the swap is all-or-nothing.
+    try:
+        old_tags: ID3 | None = ID3(target)
+    except ID3NoHeaderError:
+        old_tags = None
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"Could not read the current tags: {exc}") from exc
+
+    def _keep_tags(produced: Path) -> None:
+        if old_tags is None:
+            return
+        old_tags.delall("TLEN")  # the old audio's length, now wrong
+        old_tags.save(produced)
 
     def _run():
         return replace_track_source(
@@ -1970,23 +1986,16 @@ async def library_replace_audio(body: LibraryReplaceBody) -> dict[str, Any]:
             body.youtube_url,
             browser=browser,
             debug=body.debug,
+            before_swap=_keep_tags,
         )
 
-    result = await asyncio.to_thread(_run)
+    try:
+        result = await asyncio.to_thread(_run)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Could not replace audio: {exc}") from exc
     if result.status != "done":
         raise HTTPException(status_code=400, detail=result.detail or "Could not replace audio")
 
-    apply_track_metadata(
-        target,
-        title=meta.get("title") or target.stem,
-        artists=meta.get("artists") or "",
-        album=meta.get("album") or "",
-        album_artist=meta.get("album_artist") or "",
-        track_number=meta.get("track_number") or None,
-        compilation=bool(meta.get("compilation")),
-        cover_bytes=cover[0] if cover else None,
-        cover_mime=cover[1] if cover else None,
-    )
     updated = read_track_metadata(target)
     return {
         "path": str(target),
@@ -2050,6 +2059,110 @@ def _next_track_number(used: set[int]) -> int:
     while n in used:
         n += 1
     return n
+
+
+class LibraryCompareBody(BaseModel):
+    album_path: str = Field(min_length=1)
+    # Pick the catalogue release explicitly (from the album search) instead of guessing.
+    collection_id: str = Field(default="", max_length=64)
+
+
+@app.post("/api/library/compare")
+async def library_compare(body: LibraryCompareBody) -> dict[str, Any]:
+    """Line an album folder up against the album's full official tracklist.
+
+    Shows which songs you have, which are missing, and which files in the
+    folder aren't on the album at all, so the gaps can be filled in.
+    """
+    import album_match as matcher
+
+    folder = _resolve_library_path(body.album_path, must_exist=True)
+    if folder.is_file():
+        folder = folder.parent
+    if not folder.is_dir():
+        raise HTTPException(status_code=400, detail="Not a folder")
+
+    files = (await asyncio.to_thread(list_library_entries, str(folder)))["files"]
+
+    # What album is this? The most common album tag, else the folder name; the
+    # library's Artist/Album layout makes the parent folder the artist.
+    tagged = [str(f.get("album") or "").strip() for f in files if f.get("album")]
+    album_name = max(set(tagged), key=tagged.count) if tagged else folder.name
+    artist_hint = folder.parent.name
+    various = artist_hint == VARIOUS_ARTISTS
+
+    def _find() -> Any:
+        return matcher.find_album(
+            album_name,
+            "" if various else artist_hint,
+            collection_id=body.collection_id.strip(),
+            various=various,
+        )
+
+    try:
+        album = await asyncio.to_thread(_find)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Album lookup failed: {exc}") from exc
+
+    def _file_info(f: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "path": f["path"],
+            "name": f["name"],
+            "title": f.get("title") or f["name"],
+            "track_number": f.get("track_number"),
+        }
+
+    result: dict[str, Any] = {
+        "folder": {"path": str(folder), "name": folder.name, "songs": len(files)},
+        "guess": {"album": album_name, "artist": "" if various else artist_hint},
+        "album": None,
+        "rows": [],
+        "extras": [],
+        "summary": {"have": 0, "missing": 0, "extra": 0, "total": 0},
+    }
+    if album is None or not album.tracks:
+        result["extras"] = [_file_info(f) for f in files]
+        return result
+
+    sources = [{"idx": i, "title": f.get("title") or f["name"], "duration_ms": 0} for i, f in enumerate(files)]
+    rows: list[dict[str, Any]] = []
+    extras: list[dict[str, Any]] = []
+    for row in matcher.match_playlist(album, sources):
+        local = files[row["source"]["idx"]] if row["source"] else None
+        if row["kind"] == "extra":
+            if local is not None:
+                extras.append(_file_info(local))
+            continue
+        track = row["album_track"]
+        local_no = local.get("track_number") if local else None
+        rows.append(
+            {
+                "number": track["number"],
+                "title": track["title"],
+                "artist": track["artist"],
+                "duration_ms": track["duration_ms"],
+                "state": "have" if local else "missing",
+                "file": _file_info(local) if local else None,
+                "number_differs": bool(local and local_no is not None and local_no != track["number"]),
+            }
+        )
+
+    have = sum(1 for r in rows if r["state"] == "have")
+    result.update(
+        album={
+            "id": album.id,
+            "name": album.name,
+            "artist": album.artist,
+            "year": album.year,
+            "artwork_url": album.artwork_url,
+            "track_count": album.track_count or len(album.tracks),
+            "various_artists": album.is_various_artists,
+        },
+        rows=rows,
+        extras=extras,
+        summary={"have": have, "missing": len(rows) - have, "extra": len(extras), "total": len(rows)},
+    )
+    return result
 
 
 @app.post("/api/library/track/add")
@@ -2148,6 +2261,36 @@ async def library_rename(body: LibraryRenameBody) -> dict[str, Any]:
 @app.post("/api/library/delete")
 async def library_delete(body: LibraryPathBody) -> dict[str, Any]:
     return delete_library_entry(body.path)
+
+
+class LibraryDeleteManyBody(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=2000)
+
+
+@app.post("/api/library/delete-many")
+async def library_delete_many(body: LibraryDeleteManyBody) -> dict[str, Any]:
+    """Delete several songs/folders in one go; one bad path doesn't stop the rest."""
+
+    def _run() -> dict[str, Any]:
+        deleted: list[str] = []
+        failed: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for raw in body.paths:
+            if raw in seen:
+                continue
+            seen.add(raw)
+            try:
+                delete_library_entry(raw)
+                deleted.append(raw)
+            except HTTPException as exc:
+                # Already gone (deleted by hand in the meantime) counts as done.
+                if exc.status_code == 404:
+                    deleted.append(raw)
+                else:
+                    failed.append({"path": raw, "detail": str(exc.detail)})
+        return {"ok": not failed, "deleted": deleted, "failed": failed}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/library/mkdir")

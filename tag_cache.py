@@ -2,7 +2,7 @@
 
 Reading ID3 tags opens the file, which over a network share costs a round trip
 per song, so listing a 100-song folder used to take minutes. A file's tags only
-change when the file does, so they are cached under (path, size, modified time)
+change when the file does, so they are cached under (path, size, modified and creation time)
 and re-read automatically when either changes - including edits made in this app.
 Reads that do have to happen run in parallel, so their latency overlaps.
 """
@@ -23,6 +23,15 @@ SAVE_INTERVAL = 20.0
 MAX_ENTRIES = 60_000
 
 
+def _stamp(stat: os.stat_result) -> list[int]:
+    """What "this file hasn't changed" means: modified time and creation time.
+
+    Copying files in with Explorer keeps their modified time, so a replaced
+    album could otherwise look unchanged; the creation time is new each copy.
+    """
+    return [stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 class TagCache:
     def __init__(self, directory: Path) -> None:
         self.path = directory / "tagcache.json"
@@ -41,14 +50,14 @@ class TagCache:
         if isinstance(raw, dict):
             self._data = {k: v for k, v in raw.items() if isinstance(v, list) and len(v) == 3}
 
-    def lookup(self, key: str, mtime_ns: int, size: int) -> dict[str, Any] | None:
+    def lookup(self, key: str, mtime_ns: Any, size: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._data.get(key)
         if row and row[0] == mtime_ns and row[1] == size:
             return dict(row[2])
         return None
 
-    def store(self, key: str, mtime_ns: int, size: int, meta: dict[str, Any]) -> None:
+    def store(self, key: str, mtime_ns: Any, size: int, meta: dict[str, Any]) -> None:
         with self._lock:
             if len(self._data) >= MAX_ENTRIES and key not in self._data:
                 self._data.pop(next(iter(self._data)), None)
@@ -104,11 +113,11 @@ class TagCache:
                 stat = entry.stat()
             except OSError:
                 return reader(Path(entry.path))
-            hit = self.lookup(entry.path, stat.st_mtime_ns, stat.st_size)
+            hit = self.lookup(entry.path, _stamp(stat), stat.st_size)
             if hit is not None:
                 return hit
             meta = reader(Path(entry.path))
-            self.store(entry.path, stat.st_mtime_ns, stat.st_size, meta)
+            self.store(entry.path, _stamp(stat), stat.st_size, meta)
             return meta
 
         if len(items) <= 1:
@@ -123,9 +132,9 @@ class TagCache:
         except OSError:
             return reader(path)
         key = str(path)
-        hit = self.lookup(key, stat.st_mtime_ns, stat.st_size)
+        hit = self.lookup(key, _stamp(stat), stat.st_size)
         if hit is not None:
             return hit
         meta = reader(path)
-        self.store(key, stat.st_mtime_ns, stat.st_size, meta)
+        self.store(key, _stamp(stat), stat.st_size, meta)
         return meta

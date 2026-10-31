@@ -115,6 +115,13 @@
   };
 
   let coverPath = null;
+  // The cover belongs to one download. "auto" = filled in from a catalogue pick
+  // (tied to the album it was picked for); "manual" = uploaded, pasted or typed.
+  let coverOrigin = null;
+  let coverAlbumText = "";
+  // Bumped whenever the cover changes so a slow upload/fetch for an earlier
+  // cover can't land after (and overwrite) the one the user has now.
+  let coverSeq = 0;
   let coverObjectUrl = null;
   let logPinnedToBottom = true;
   let lastVersion = -1;
@@ -251,7 +258,10 @@
   }
 
   function clearJobCover() {
+    coverSeq += 1;
     coverPath = null;
+    coverOrigin = null;
+    coverAlbumText = "";
     if (els.jobCoverFile) els.jobCoverFile.value = "";
     if (els.jobCoverUrl) els.jobCoverUrl.value = "";
     setCoverPreview("");
@@ -383,7 +393,10 @@
     if (hit.artist) autoFillAlbumArtist(hit.various_artists ? VARIOUS_ARTISTS : hit.artist);
     if (els.jobCoverUrl && hit.artwork_url) {
       els.jobCoverUrl.value = hit.artwork_url;
-      await previewCoverUrl();
+      await previewCoverUrl({ origin: "auto" });
+    } else if (coverOrigin === "auto") {
+      // A different release with no artwork: the old album's cover is wrong for it.
+      clearJobCover();
     }
     // Only a real catalog album (not a bare song hit) carries an id the
     // review step can match a tracklist against.
@@ -491,7 +504,9 @@
 
   async function ingestCoverFile(file) {
     if (!file || !String(file.type || "").startsWith("image/")) return false;
+    const seq = ++coverSeq;
     coverPath = null;
+    coverOrigin = "manual";
     if (els.jobCoverUrl) els.jobCoverUrl.value = "";
     assignCoverFileInput(file);
     setCoverPreview(URL.createObjectURL(file), { objectUrl: true });
@@ -500,6 +515,7 @@
       form.append("file", file, file.name || "cover.png");
       const res = await fetch("/api/download/cover", { method: "POST", body: form });
       const data = await res.json().catch(() => ({}));
+      if (seq !== coverSeq) return true;
       if (res.ok && data.path) {
         coverPath = data.path;
         if (data.preview_url) setCoverPreview(data.preview_url);
@@ -1238,6 +1254,13 @@
         throw new Error(message);
       }
       if (data.status) applyState(data.status);
+      // The job has its own copy of the cover now. One that was uploaded or
+      // pasted was meant for this download only, so the next one starts clean
+      // (a catalogue cover stays: it is still right while the album is unchanged).
+      const stillSame =
+        (body.cover_path || null) === (coverPath || null) &&
+        (body.cover_url || null) === (els.jobCoverUrl?.value.trim() || null);
+      if (coverOrigin !== "auto" && stillSame) clearJobCover();
       return data;
     } finally {
       queueSubmitting = false;
@@ -2018,6 +2041,10 @@
     if (selectedCollectionId && els.album.value.trim() !== selectedCollectionLabel) {
       forgetSelectedCollection();
     }
+    // Same for a cover that came from a catalogue pick: it is that album's.
+    if (coverOrigin === "auto" && els.album.value.trim() !== coverAlbumText) {
+      clearJobCover();
+    }
     scheduleAlbumMatchSearch();
   });
   els.album.addEventListener("focus", () => {
@@ -2095,9 +2122,15 @@
   });
 
   let coverUrlTimer = null;
-  async function previewCoverUrl() {
+  async function previewCoverUrl({ origin = "manual" } = {}) {
     const url = els.jobCoverUrl?.value.trim();
     if (!url) return;
+    const seq = ++coverSeq;
+    // The previous cover's saved copy must never travel with a new URL: if the
+    // fetch below fails, the server falls back to fetching the URL itself.
+    coverPath = null;
+    coverOrigin = origin;
+    coverAlbumText = origin === "auto" ? (els.album?.value || "").trim() : "";
     if (els.jobCoverFile) els.jobCoverFile.value = "";
     // Show remote URL immediately; replace with server-cached preview when ready.
     setCoverPreview(url);
@@ -2108,7 +2141,7 @@
         body: JSON.stringify({ url }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) return;
+      if (seq !== coverSeq || !res.ok) return;
       coverPath = data.path || null;
       if (data.preview_url) setCoverPreview(data.preview_url);
     } catch (_) {
@@ -2116,9 +2149,14 @@
     }
   }
 
-  els.jobCoverUrl?.addEventListener("change", previewCoverUrl);
+  els.jobCoverUrl?.addEventListener("change", () => previewCoverUrl());
   els.jobCoverUrl?.addEventListener("input", () => {
     clearTimeout(coverUrlTimer);
+    // Emptying the box means "not that cover": don't keep sending its saved copy.
+    if (!els.jobCoverUrl.value.trim() && !els.jobCoverFile?.files?.length) {
+      clearJobCover();
+      return;
+    }
     coverUrlTimer = setTimeout(() => {
       if (els.jobCoverUrl.value.trim()) previewCoverUrl();
     }, 450);
@@ -2148,7 +2186,7 @@
       handleCoverPaste(ev).catch(() => {});
       return;
     }
-    setTimeout(previewCoverUrl, 0);
+    setTimeout(() => previewCoverUrl(), 0);
   });
 
   document.addEventListener("paste", (ev) => {

@@ -52,6 +52,22 @@
     nameInput: $("name-modal-input"),
     btnNameCancel: $("btn-name-cancel"),
     btnNameConfirm: $("btn-name-confirm"),
+    btnDeleteSelected: $("btn-lib-delete-selected"),
+    folderBar: $("lib-folderbar"),
+    folderName: $("lib-folder-name"),
+    folderSub: $("lib-folder-sub"),
+    btnFolderAdd: $("btn-folder-add"),
+    btnFolderCompare: $("btn-folder-compare"),
+    compareModal: $("compare-modal"),
+    compareFolder: $("compare-folder"),
+    compareAlbum: $("compare-album"),
+    compareBody: $("compare-body"),
+    comparePicker: $("compare-picker"),
+    compareQ: $("compare-q"),
+    compareResults: $("compare-results"),
+    compareStatus: $("compare-status"),
+    btnCompareClose: $("btn-compare-close"),
+    btnCompareSearch: $("btn-compare-search"),
     addTrackModal: $("add-track-modal"),
     addTrackAlbum: $("add-track-album"),
     addTrackUrl: $("add-track-url"),
@@ -313,6 +329,10 @@
         count > 1 ? `Edit ${count} selected` : count === 1 ? "Edit selected" : "Edit selected";
     }
     if (els.btnClearSelected) els.btnClearSelected.disabled = count < 1;
+    if (els.btnDeleteSelected) {
+      els.btnDeleteSelected.disabled = count < 1;
+      els.btnDeleteSelected.textContent = count > 0 ? `Delete ${count} selected` : "Delete selected";
+    }
     if (els.btnSelectAll) {
       els.btnSelectAll.disabled = visible < 1;
       els.btnSelectAll.textContent =
@@ -393,6 +413,7 @@
 
   async function renderSearch(query) {
     renderCrumbs();
+    if (els.folderBar) els.folderBar.hidden = true;
     const seq = ++searchSeq;
     els.summary.textContent = "Searching…";
     els.list.innerHTML = '<p class="track-empty">Searching library…</p>';
@@ -497,6 +518,7 @@
       const folders = data.folders || [];
       const files = sortFiles(data.files);
       els.summary.textContent = `${folders.length} folders · ${files.length} tracks`;
+      renderFolderBar(folders.length, files.length);
 
       const entries = [
         ...folders.map((folder) => ({ folder })),
@@ -905,6 +927,124 @@
     await openFolder(libPath || null);
   }
 
+  // ---- Keep the view in step with changes made outside this page ------------------------
+  // Albums deleted or dropped into the library by hand (Explorer, another device)
+  // never pass through this page, so the listings it cached go stale. Re-check the
+  // open folder (and any expanded ones) when the page regains attention, when the
+  // Library tab opens, and periodically while it is on screen.
+
+  const SYNC_INTERVAL_MS = 20000;
+  let syncing = false;
+  let lastSyncAt = 0;
+
+  function listingSignature(data) {
+    return JSON.stringify([
+      (data.folders || []).map((f) => f.path),
+      (data.files || []).map((f) => [
+        f.path, f.size, f.title, f.artists, f.album, f.track_number, f.has_cover,
+      ]),
+    ]);
+  }
+
+  async function fetchFresh(path) {
+    const qs = path ? `?path=${encodeURIComponent(path)}` : "";
+    const res = await fetch(`/api/library${qs}`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  // Selections and expanded folders that no longer exist would otherwise linger
+  // (and "Delete selected" would count ghosts).
+  function pruneGone(goneKeys) {
+    const norm = (p) => p.replace(/\\/g, "/");
+    const gone = goneKeys.filter(Boolean).map(norm);
+    const isGone = (path) => {
+      const n = norm(path);
+      return gone.some((g) => n === g || n.startsWith(`${g}/`));
+    };
+    for (const path of [...selected]) if (isGone(path)) selected.delete(path);
+    for (const path of [...expanded]) if (isGone(path)) expanded.delete(path);
+    // Entries that vanished from a folder that still exists.
+    for (const [key, listing] of cache.entries()) {
+      const present = new Set([
+        ...(listing.files || []).map((f) => norm(f.path)),
+        ...(listing.folders || []).map((f) => norm(f.path)),
+      ]);
+      const base = norm(listing.path || key);
+      for (const set of [selected, expanded]) {
+        for (const path of [...set]) {
+          const n = norm(path);
+          if (n.slice(0, n.lastIndexOf("/")) === base && !present.has(n)) set.delete(path);
+        }
+      }
+    }
+  }
+
+  async function syncLibrary({ force = false } = {}) {
+    if (syncing) return;
+    if (!force && (document.hidden || document.documentElement.dataset.view !== "library")) return;
+    if (searchQuery.trim()) return; // search results have no folder to compare
+    syncing = true;
+    lastSyncAt = Date.now();
+    try {
+      const keys = [libPath || "", ...[...expanded].filter((p) => cache.has(p))];
+      const goneKeys = [];
+      let changed = false;
+      for (const key of keys) {
+        const { ok, status, data } = await fetchFresh(key || null);
+        if (!ok) {
+          if (status === 404) {
+            goneKeys.push(key);
+            changed = true;
+          }
+          continue; // a transient error (share busy) isn't a change
+        }
+        const before = cache.get(key);
+        if (!before || listingSignature(before) !== listingSignature(data)) {
+          cache.set(key, data);
+          changed = true;
+        }
+      }
+      if (!changed) return;
+
+      for (const key of goneKeys) if (key) invalidate(key);
+      pruneGone(goneKeys);
+
+      if (libPath && goneKeys.includes(libPath)) {
+        // The folder being viewed was deleted: fall back to the nearest one that exists.
+        const parts = relativeParts(libPath);
+        for (let n = parts.length - 1; n >= 1; n -= 1) {
+          const target = joinUnderRoot(parts.slice(0, n));
+          const probe = await fetchFresh(target);
+          if (probe.ok) {
+            cache.set(target, probe.data);
+            await openFolder(target);
+            return;
+          }
+        }
+        await openFolder(null);
+        return;
+      }
+      await render();
+    } catch (_) {
+      /* offline or server restarting: try again next time */
+    } finally {
+      syncing = false;
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) syncLibrary();
+  });
+  window.addEventListener("focus", () => syncLibrary());
+  setInterval(() => {
+    if (Date.now() - lastSyncAt >= SYNC_INTERVAL_MS - 500) syncLibrary();
+  }, SYNC_INTERVAL_MS);
+  // Opening the Library tab brings it up to date straight away.
+  new MutationObserver(() => {
+    if (document.documentElement.dataset.view === "library") syncLibrary();
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-view"] });
+
   async function renameEntry(path) {
     const current = path.split(/[/\\]/).pop();
     const next = await askName({
@@ -957,6 +1097,49 @@
     await refresh();
   }
 
+  async function deleteSelected() {
+    const paths = [...selected];
+    if (!paths.length) return;
+    const baseName = (p) => p.split(/[/\\]/).pop();
+    const names = paths.slice(0, 5).map((p) => `\u2022 ${baseName(p)}`);
+    const more = paths.length > names.length ? `\n\u2026and ${paths.length - names.length} more` : "";
+    const noun = paths.length === 1 ? "this item" : `these ${paths.length} items`;
+    if (!window.confirm(`Delete ${noun}? This cannot be undone.\n\n${names.join("\n")}${more}`)) return;
+
+    const busy = [els.btnDeleteSelected, els.btnEditSelected, els.btnClearSelected, els.btnSelectAll];
+    busy.forEach((btn) => { if (btn) btn.disabled = true; });
+    if (els.btnDeleteSelected) els.btnDeleteSelected.textContent = "Deleting\u2026";
+    try {
+      const res = await fetch("/api/library/delete-many", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(typeof data.detail === "string" ? data.detail : "Delete failed");
+        return;
+      }
+      for (const path of data.deleted || []) {
+        selected.delete(path);
+        expanded.delete(path);
+        if (selectedPath === path) closeEditor();
+      }
+      if (data.failed?.length) {
+        const first = data.failed
+          .slice(0, 3)
+          .map((f) => `${baseName(f.path)}: ${f.detail}`)
+          .join("\n");
+        alert(`Deleted ${(data.deleted || []).length}, but ${data.failed.length} could not be deleted:\n${first}`);
+      }
+    } catch (err) {
+      alert(err.message || "Delete failed");
+    } finally {
+      await refresh();
+      updateSelectionUi();
+    }
+  }
+
   async function createFolder() {
     const name = await askName({
       title: "New folder",
@@ -978,6 +1161,225 @@
     await refresh();
   }
 
+  // ---- Inside an album folder: add songs and compare against the full album ---------
+
+  function renderFolderBar(folderCount, fileCount) {
+    const bar = els.folderBar;
+    if (!bar) return;
+    const parts = relativeParts(libPath);
+    // Artist/Album is the library layout; a folder that holds songs counts too.
+    const looksLikeAlbum = parts.length >= 2 || fileCount > 0;
+    bar.hidden = !(parts.length >= 1 && looksLikeAlbum);
+    if (bar.hidden) return;
+    if (els.folderName) els.folderName.textContent = parts[parts.length - 1];
+    if (els.folderSub) {
+      els.folderSub.textContent = `${fileCount} song${fileCount === 1 ? "" : "s"}`;
+    }
+  }
+
+  let compareFolderPath = null;
+  let compareCollectionId = "";
+  let compareSeq = 0;
+
+  function setCompareStatus(message, { error = false } = {}) {
+    const el = els.compareStatus;
+    if (!el) return;
+    if (!message) {
+      el.textContent = "";
+      el.classList.add("hidden");
+      el.classList.remove("is-error");
+      return;
+    }
+    el.textContent = message;
+    el.classList.toggle("is-error", !!error);
+    el.classList.remove("hidden");
+  }
+
+  function fmtDuration(ms) {
+    if (!ms) return "";
+    const total = Math.round(ms / 1000);
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  }
+
+  async function openCompare(path, { collectionId = "" } = {}) {
+    compareFolderPath = path;
+    compareCollectionId = collectionId;
+    const name = path.split(/[/\\]/).pop();
+    if (els.compareFolder) els.compareFolder.textContent = name;
+    if (els.compareResults) {
+      els.compareResults.innerHTML = "";
+      els.compareResults.classList.add("hidden");
+    }
+    if (els.comparePicker) els.comparePicker.open = false;
+    if (els.compareAlbum) els.compareAlbum.innerHTML = "";
+    if (els.compareBody) els.compareBody.innerHTML = skeletonRows(5);
+    setCompareStatus("");
+    els.compareModal?.classList.remove("hidden");
+    await loadCompare();
+  }
+
+  function closeCompare() {
+    els.compareModal?.classList.add("hidden");
+    compareFolderPath = null;
+    compareSeq++;
+  }
+
+  async function loadCompare() {
+    const path = compareFolderPath;
+    if (!path) return;
+    const seq = ++compareSeq;
+    try {
+      const res = await fetch("/api/library/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ album_path: path, collection_id: compareCollectionId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (seq !== compareSeq) return;
+      if (!res.ok) throw new Error(data.detail || "Could not compare this folder");
+      renderCompare(data);
+    } catch (err) {
+      if (seq !== compareSeq) return;
+      if (els.compareBody) els.compareBody.innerHTML = "";
+      setCompareStatus(err.message || "Could not compare this folder", { error: true });
+    }
+  }
+
+  function renderCompare(data) {
+    const album = data.album;
+    if (!album) {
+      els.compareAlbum.innerHTML = "";
+      const g = data.guess || {};
+      els.compareBody.innerHTML = `<p class="track-empty">Couldn't find “${escapeHtml(g.album || "this album")}”${
+        g.artist ? ` by ${escapeHtml(g.artist)}` : ""
+      } in the catalogue. Search for it below.</p>`;
+      if (els.comparePicker) els.comparePicker.open = true;
+      if (els.compareQ && !els.compareQ.value) els.compareQ.value = [g.artist, g.album].filter(Boolean).join(" ");
+      return;
+    }
+
+    const s = data.summary;
+    const bits = [album.artist, album.year && String(album.year), `${album.track_count} tracks`].filter(Boolean);
+    const art = String(album.artwork_url || "").replaceAll('"', "&quot;");
+    els.compareAlbum.innerHTML = `
+      ${art ? `<img class="compare-art" alt="" src="${art}" />` : ""}
+      <div class="compare-album-copy">
+        <div class="compare-album-name">${escapeHtml(album.name)}</div>
+        <div class="compare-album-sub">${escapeHtml(bits.join(" · "))}</div>
+        <div class="compare-chips">
+          <span class="compare-chip ok">${s.have} of ${s.total} on disk</span>
+          ${s.missing ? `<span class="compare-chip warn">${s.missing} missing</span>` : '<span class="compare-chip ok">Complete</span>'}
+          ${s.extra ? `<span class="compare-chip">${s.extra} not on album</span>` : ""}
+        </div>
+      </div>`;
+
+    const rows = data.rows
+      .map((r) => {
+        const dur = fmtDuration(r.duration_ms);
+        if (r.state === "have") {
+          const differs = r.number_differs
+            ? `<span class="compare-flag" title="This file is tagged track ${escapeHtml(String(r.file.track_number))}">tagged #${escapeHtml(String(r.file.track_number))}</span>`
+            : "";
+          return `
+            <li class="compare-row is-have">
+              <span class="compare-no">${r.number}</span>
+              <span class="compare-mark ok" aria-label="Have">✓</span>
+              <span class="compare-copy">
+                <span class="compare-title">${escapeHtml(r.title)}</span>
+                <span class="compare-sub">${escapeHtml(r.file.name)}</span>
+              </span>
+              ${differs}
+              <span class="compare-dur">${escapeHtml(dur)}</span>
+            </li>`;
+        }
+        return `
+          <li class="compare-row is-missing">
+            <span class="compare-no">${r.number}</span>
+            <span class="compare-mark" aria-label="Missing">–</span>
+            <span class="compare-copy">
+              <span class="compare-title">${escapeHtml(r.title)}</span>
+              <span class="compare-sub">Missing${r.artist ? ` · ${escapeHtml(r.artist)}` : ""}</span>
+            </span>
+            <span class="compare-dur">${escapeHtml(dur)}</span>
+            <button class="lib-btn primary" type="button" data-compare-add="${r.number}">Add</button>
+          </li>`;
+      })
+      .join("");
+
+    const extras = data.extras.length
+      ? `<h3 class="compare-extra-head">Not on this album</h3>
+         <ul class="compare-list">${data.extras
+           .map(
+             (f) => `<li class="compare-row is-extra">
+               <span class="compare-copy">
+                 <span class="compare-title">${escapeHtml(f.title)}</span>
+                 <span class="compare-sub">${escapeHtml(f.name)}</span>
+               </span></li>`,
+           )
+           .join("")}</ul>`
+      : "";
+
+    els.compareBody.innerHTML = `<ul class="compare-list">${rows}</ul>${extras}`;
+    els.compareBody.querySelectorAll("[data-compare-add]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const row = data.rows.find((r) => String(r.number) === btn.getAttribute("data-compare-add"));
+        if (!row || !compareFolderPath) return;
+        const folder = compareFolderPath;
+        openAddTrack(
+          folder,
+          { title: row.title, artist: row.artist, number: row.number },
+          // Reopen the comparison so the new song shows up as "have".
+          () => openCompare(folder, { collectionId: compareCollectionId || String(album.id || "") }),
+        );
+      });
+    });
+  }
+
+  async function searchCompareAlbum() {
+    const q = (els.compareQ?.value || "").trim();
+    if (q.length < 2) {
+      setCompareStatus("Type at least 2 characters to search.", { error: true });
+      return;
+    }
+    setCompareStatus("Searching albums…");
+    try {
+      const res = await fetch(`/api/album/search?q=${encodeURIComponent(q)}&limit=8`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Album search failed");
+      const list = els.compareResults;
+      list.innerHTML = "";
+      for (const hit of data.results || []) {
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cover-hit";
+        const bits = [hit.artist, hit.year && String(hit.year)].filter(Boolean);
+        if (hit.track_count) bits.push(`${hit.track_count} tracks`);
+        const art = String(hit.artwork_url || "").replaceAll('"', "&quot;");
+        btn.innerHTML = `
+          <img class="cover-hit-art" alt="" loading="lazy" src="${art}" />
+          <span class="cover-hit-body">
+            <span class="cover-hit-title">${escapeHtml(hit.name)}</span>
+            <span class="cover-hit-meta">${escapeHtml(bits.join(" · "))}</span>
+          </span>`;
+        btn.addEventListener("click", async () => {
+          list.classList.add("hidden");
+          if (els.comparePicker) els.comparePicker.open = false;
+          setCompareStatus("");
+          compareCollectionId = String(hit.id);
+          if (els.compareBody) els.compareBody.innerHTML = skeletonRows(5);
+          await loadCompare();
+        });
+        li.appendChild(btn);
+        list.appendChild(li);
+      }
+      list.classList.toggle("hidden", !(data.results || []).length);
+      setCompareStatus((data.results || []).length ? "" : "No albums found.");
+    } catch (err) {
+      setCompareStatus(err.message || String(err), { error: true });
+    }
+  }
+
   let addTrackPath = null;
 
   function setAddTrackStatus(message, { error = false } = {}) {
@@ -994,14 +1396,19 @@
     el.classList.remove("hidden");
   }
 
-  function openAddTrack(path) {
+  let addTrackDone = null;
+
+  // `preset` prefills the form (used by Compare's per-song Add); `onDone` runs
+  // after the song is saved.
+  function openAddTrack(path, preset = {}, onDone = null) {
     addTrackPath = path;
+    addTrackDone = onDone;
     const name = path.split(/[/\\]/).pop();
     if (els.addTrackAlbum) els.addTrackAlbum.textContent = name;
     if (els.addTrackUrl) els.addTrackUrl.value = "";
-    if (els.addTrackTitleInput) els.addTrackTitleInput.value = "";
-    if (els.addTrackArtist) els.addTrackArtist.value = "";
-    if (els.addTrackNumber) els.addTrackNumber.value = "";
+    if (els.addTrackTitleInput) els.addTrackTitleInput.value = preset.title || "";
+    if (els.addTrackArtist) els.addTrackArtist.value = preset.artist || "";
+    if (els.addTrackNumber) els.addTrackNumber.value = preset.number ? String(preset.number) : "";
     setAddTrackStatus("");
     els.addTrackModal?.classList.remove("hidden");
     requestAnimationFrame(() => els.addTrackUrl?.focus());
@@ -1010,6 +1417,7 @@
   function closeAddTrackModal() {
     els.addTrackModal?.classList.add("hidden");
     addTrackPath = null;
+    addTrackDone = null;
   }
 
   async function submitAddTrack() {
@@ -1049,10 +1457,12 @@
         return;
       }
       const savedPath = addTrackPath;
+      const done = addTrackDone;
       invalidate(savedPath);
       expanded.add(savedPath);
       closeAddTrackModal();
       await refresh();
+      if (done) await done();
     } catch (err) {
       setAddTrackStatus(err.message || "Could not add that song", { error: true });
     } finally {
@@ -1376,9 +1786,11 @@
       }
       setReplaceStatus("Done — audio replaced, tags kept.");
       if (els.replaceUrl) els.replaceUrl.value = "";
-      if (data.has_cover) {
-        setCoverSrc(`/api/library/cover?path=${encodeURIComponent(selectedPath)}&t=${Date.now()}`);
-      }
+      setCoverSrc(
+        data.has_cover
+          ? `/api/library/cover?path=${encodeURIComponent(selectedPath)}&t=${Date.now()}`
+          : "",
+      );
       await refresh();
     } catch (err) {
       setReplaceStatus(err.message || "Could not replace audio", { error: true });
@@ -1506,6 +1918,23 @@
     try { localStorage.setItem("md-lib-sort", sortMode); } catch (_) { /* ignore */ }
     updateSortButton();
     await render();
+  });
+
+  els.btnDeleteSelected?.addEventListener("click", () => deleteSelected());
+  els.btnFolderAdd?.addEventListener("click", () => {
+    if (libPath) openAddTrack(libPath);
+  });
+  els.btnFolderCompare?.addEventListener("click", () => {
+    if (libPath) openCompare(libPath);
+  });
+  els.btnCompareClose?.addEventListener("click", () => closeCompare());
+  els.btnCompareSearch?.addEventListener("click", () => searchCompareAlbum());
+  bindBackdropClose(els.compareModal, () => closeCompare());
+  els.compareQ?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      searchCompareAlbum();
+    }
   });
 
   els.btnAddTrackClose?.addEventListener("click", () => closeAddTrackModal());

@@ -1827,15 +1827,20 @@ def replace_track_source(
     browser: str | None = None,
     debug: bool = False,
     callbacks: DownloadCallbacks | None = None,
+    before_swap: Callable[[Path], None] | None = None,
 ) -> TrackDownloadResult:
     """Swap a library track's audio for a pasted YouTube video, in place.
 
     Used to fix a wrong or low-quality match after the fact without losing
-    the tags already on the file (the caller re-applies them — this only
-    replaces the audio). Downloads into an isolated temp folder rather than
-    ``target_mp3``'s own directory: the download's computed filename comes
-    from a throwaway title, not the file's real name, so it must never be
-    confused with a sibling track when a name collision is possible.
+    the tags already on the file. Downloads into an isolated temp folder
+    rather than ``target_mp3``'s own directory: the download's computed
+    filename comes from a throwaway title, not the file's real name, so it
+    must never be confused with a sibling track when a name collision is
+    possible.
+
+    ``before_swap`` receives the finished download while it is still in the
+    temp folder, so the caller can write the old tags onto it. Tags and audio
+    then land together; a failure in either leaves the original untouched.
     """
     if not YOUTUBE_VIDEO_RE.search(youtube_url or ""):
         emit("Error: that does not look like a YouTube video URL.", callbacks, stderr=True)
@@ -1877,8 +1882,28 @@ def replace_track_source(
         if not produced:
             return TrackDownloadResult("failed", "Download did not produce an MP3")
 
+        if before_swap is not None:
+            try:
+                before_swap(produced)
+            except Exception as exc:  # noqa: BLE001
+                return TrackDownloadResult("failed", f"Could not keep the original tags: {exc}")
+
         target_mp3.parent.mkdir(parents=True, exist_ok=True)
-        produced.replace(target_mp3)
+        # The temp folder is usually a different volume from the library (a
+        # network share, or a Docker bind mount), where a plain rename fails.
+        # Copy to a sibling file first, then rename over the original, so an
+        # interrupted copy never leaves the song half-written.
+        staged = target_mp3.with_name(f".md-replace-{os.getpid()}-{time.monotonic_ns()}.tmp")
+        try:
+            shutil.copyfile(produced, staged)
+            os.replace(staged, target_mp3)
+        except OSError as exc:
+            return TrackDownloadResult("failed", f"Could not write the new audio: {exc}")
+        finally:
+            try:
+                staged.unlink()
+            except OSError:
+                pass
         emit(f"Replaced audio: {target_mp3.name}", callbacks)
         return TrackDownloadResult("done", target_mp3.name)
     finally:

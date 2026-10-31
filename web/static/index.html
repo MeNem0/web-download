@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="/static/style.css?v=43" />
+  <link rel="stylesheet" href="/static/style.css?v=45" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -407,6 +407,16 @@
           <span id="lib-summary" class="summary">Artist → album → songs</span>
         </div>
         <nav id="lib-crumbs" class="lib-crumbs" aria-label="Library path"></nav>
+        <div id="lib-folderbar" class="lib-folderbar" hidden>
+          <div class="lib-folderbar-copy">
+            <strong id="lib-folder-name"></strong>
+            <span id="lib-folder-sub"></span>
+          </div>
+          <div class="lib-folderbar-actions">
+            <button id="btn-folder-add" class="btn solid small" type="button">Add song</button>
+            <button id="btn-folder-compare" class="btn ghost small" type="button">Compare with album</button>
+          </div>
+        </div>
         <div class="lib-search-row">
           <label class="lib-search-field">
             <span class="sr-only">Search library</span>
@@ -432,6 +442,7 @@
             <button id="btn-lib-select-all" class="btn ghost quiet" type="button">Select all</button>
             <button id="btn-lib-clear-selected" class="btn ghost quiet" type="button" disabled>Clear</button>
             <button id="btn-lib-edit-selected" class="btn solid" type="button" disabled>Edit selected</button>
+            <button id="btn-lib-delete-selected" class="btn danger" type="button" disabled>Delete selected</button>
           </div>
         </div>
         <div id="lib-list" class="lib-tree" role="tree">
@@ -697,8 +708,29 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=41"></script>
-  <script src="/static/library.js?v=41"></script>
+  <div id="compare-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="compare-title">
+    <div class="modal-card compare-card">
+      <div class="panel-head">
+        <h2 id="compare-title">Compare with album</h2>
+        <button id="btn-compare-close" class="btn ghost small" type="button">Close</button>
+      </div>
+      <p id="compare-folder" class="browse-path"></p>
+      <div id="compare-album" class="compare-album"></div>
+      <div id="compare-body" class="compare-body"></div>
+      <details id="compare-picker" class="compare-picker">
+        <summary>Not the right album?</summary>
+        <div class="compare-search">
+          <input id="compare-q" type="text" placeholder="Search for the album…" autocomplete="off" />
+          <button id="btn-compare-search" class="btn ghost small" type="button">Find</button>
+        </div>
+        <ul id="compare-results" class="cover-search-results hidden" role="listbox"></ul>
+      </details>
+      <p id="compare-status" class="cover-search-status hidden"></p>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=42"></script>
+  <script src="/static/library.js?v=45"></script>
   <script src="/static/failures.js?v=42"></script>
   <script src="/static/ui.js?v=41"></script>
 </body>
