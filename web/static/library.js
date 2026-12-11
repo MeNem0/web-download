@@ -1,5 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+  // Which album catalogue answered, shown beside each search result.
+  const CATALOGUE_LABELS = { itunes: "Apple", deezer: "Deezer", musicbrainz: "MusicBrainz", spotify: "Spotify" };
 
   const els = {
     crumbs: $("lib-crumbs"),
@@ -203,6 +205,7 @@
     if (els.artists && !els.artists.value.trim() && hit.artist) {
       els.artists.value = hit.artist;
     }
+    bulkCoverFile = null;
     els.coverUrl.value = hit.artwork_url;
     setCoverSrc(hit.artwork_url);
     setMetaCoverSearchStatus(`Cover set · ${hit.album || hit.title}`);
@@ -1355,6 +1358,7 @@
         btn.className = "cover-hit";
         const bits = [hit.artist, hit.year && String(hit.year)].filter(Boolean);
         if (hit.track_count) bits.push(`${hit.track_count} tracks`);
+        if (hit.source) bits.push(CATALOGUE_LABELS[hit.source] || hit.source);
         const art = String(hit.artwork_url || "").replaceAll('"', "&quot;");
         btn.innerHTML = `
           <img class="cover-hit-art" alt="" loading="lazy" src="${art}" />
@@ -1362,6 +1366,9 @@
             <span class="cover-hit-title">${escapeHtml(hit.name)}</span>
             <span class="cover-hit-meta">${escapeHtml(bits.join(" · "))}</span>
           </span>`;
+        btn.querySelector("img")?.addEventListener("error", (e) => {
+          e.target.style.visibility = "hidden";
+        });
         btn.addEventListener("click", async () => {
           list.classList.add("hidden");
           if (els.comparePicker) els.comparePicker.open = false;
@@ -1569,6 +1576,7 @@
     els.trackNo.value = "";
     if (els.compilation) els.compilation.checked = false;
     els.coverUrl.value = "";
+    bulkCoverFile = null;
     els.filename.textContent = `${paths.length} files selected`;
     setCoverSrc("");
     clearMetaCoverSearch();
@@ -1579,10 +1587,36 @@
     els.modal.classList.add("hidden");
     selectedPath = "";
     bulkPaths = [];
+    bulkCoverFile = null;
     editMode = "single";
     setCoverSrc("");
     clearMetaCoverSearch();
     closeReplacePanel();
+  }
+
+  // In multi-edit an image is only staged when chosen; Apply writes it to every
+  // selected song along with the other fields.
+  let bulkCoverFile = null;
+
+  function stageBulkCover(file) {
+    if (!file) return;
+    if (!String(file.type || "").startsWith("image/")) {
+      setMetaCoverSearchStatus("That file isn't an image.", { error: true });
+      return;
+    }
+    bulkCoverFile = file;
+    els.coverUrl.value = "";
+    setCoverSrc("");
+    coverObjectUrl = URL.createObjectURL(file);
+    els.cover.src = coverObjectUrl;
+    els.cover.style.visibility = "visible";
+    clearMetaCoverSearch();
+    setMetaCoverSearchStatus(`Cover ready · press Apply to set it on ${bulkPaths.length} songs`);
+  }
+
+  function unstageBulkCover() {
+    bulkCoverFile = null;
+    setCoverSrc("");
   }
 
   async function saveTags() {
@@ -1638,37 +1672,82 @@
       !body.track_number &&
       !body.number_sequentially &&
       body.compilation === null &&
-      !body.cover_url
+      !body.cover_url &&
+      !bulkCoverFile
     ) {
-      alert("Enter at least one field to apply, or set a cover URL.");
+      alert("Enter at least one field to apply, or choose a cover image.");
       return;
     }
+    const coverFile = bulkCoverFile;
+    const needsMeta = !!(
+      body.artists ||
+      body.album_artist ||
+      body.album ||
+      body.track_number ||
+      body.number_sequentially ||
+      body.compilation !== null ||
+      body.cover_url
+    );
+    const label = els.btnSave.textContent;
     els.btnSave.disabled = true;
+    els.btnSave.textContent = "Applying…";
+    const problems = [];
     try {
-      const res = await fetch("/api/library/meta/bulk", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        alert(data.detail || "Bulk save failed");
-        return;
+      if (needsMeta) {
+        const res = await fetch("/api/library/meta/bulk", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          alert(data.detail || "Bulk save failed");
+          return;
+        }
+        if (data.errors?.length) problems.push(...data.errors);
       }
-      if (data.errors?.length) {
-        alert(`Updated ${data.updated} file(s). Some failed:\n${data.errors.slice(0, 5).join("\n")}`);
+      if (coverFile) {
+        const form = new FormData();
+        form.append("paths", JSON.stringify(bulkPaths));
+        form.append("file", coverFile, coverFile.name || "cover.jpg");
+        const res = await fetch("/api/library/cover/bulk", { method: "POST", body: form });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          alert(
+            `${needsMeta ? "The other changes were saved, but the cover was not set: " : ""}${
+              typeof data.detail === "string" ? data.detail : "Cover upload failed"
+            }`,
+          );
+          if (needsMeta) {
+            bulkCoverFile = null;
+            closeEditor();
+            await refresh();
+          }
+          return;
+        }
+        if (data.errors?.length) problems.push(...data.errors);
+      }
+      if (problems.length) {
+        alert(`Some songs could not be updated:\n${problems.slice(0, 5).join("\n")}`);
       }
       els.coverUrl.value = "";
       closeEditor();
       await refresh();
     } finally {
       els.btnSave.disabled = false;
+      els.btnSave.textContent = label;
     }
   }
 
   async function clearCover() {
     if (editMode === "bulk") {
       if (!bulkPaths.length) return;
+      if (bulkCoverFile) {
+        // Just take back the image that was chosen but not applied yet.
+        unstageBulkCover();
+        setMetaCoverSearchStatus("");
+        return;
+      }
       if (!window.confirm(`Remove cover art from ${bulkPaths.length} files?`)) return;
       const res = await fetch("/api/library/meta/bulk", {
         method: "PUT",
@@ -1716,35 +1795,7 @@
     if (!file) return;
     if (editMode === "bulk") {
       if (!bulkPaths.length) return;
-      els.btnSave.disabled = true;
-      let ok = 0;
-      const errors = [];
-      try {
-        for (const path of bulkPaths) {
-          const form = new FormData();
-          form.append("file", file);
-          const res = await fetch(
-            `/api/library/cover?path=${encodeURIComponent(path)}`,
-            { method: "POST", body: form },
-          );
-          if (res.ok) ok += 1;
-          else {
-            const data = await res.json().catch(() => ({}));
-            errors.push(`${path.split(/[/\\]/).pop()}: ${data.detail || res.status}`);
-          }
-        }
-        if (file.type.startsWith("image/")) {
-          coverObjectUrl = URL.createObjectURL(file);
-          els.cover.src = coverObjectUrl;
-          els.cover.style.visibility = "visible";
-        }
-        if (errors.length) {
-          alert(`Cover set on ${ok} file(s). Some failed:\n${errors.slice(0, 5).join("\n")}`);
-        }
-        await refresh();
-      } finally {
-        els.btnSave.disabled = false;
-      }
+      stageBulkCover(file);
       return;
     }
     if (!selectedPath) return;
@@ -1866,6 +1917,14 @@
   els.btnCoverClear.addEventListener("click", clearCover);
   els.btnCoverSearch?.addEventListener("click", () => {
     runMetaCoverSearch();
+  });
+  els.coverUrl?.addEventListener("input", () => {
+    // A typed URL replaces an image that was chosen but not applied yet.
+    if (bulkCoverFile && els.coverUrl.value.trim()) {
+      bulkCoverFile = null;
+      setCoverSrc("");
+      setMetaCoverSearchStatus("");
+    }
   });
   els.coverFile.addEventListener("change", () => {
     const file = els.coverFile.files && els.coverFile.files[0];

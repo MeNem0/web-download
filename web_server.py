@@ -30,6 +30,7 @@ variables win over the file):
 from __future__ import annotations
 
 import asyncio
+import json
 import ipaddress
 import os
 import re
@@ -68,7 +69,7 @@ NO_RESULTS_PREFIXES = (
     "  no result within ",
 )
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -1943,6 +1944,52 @@ async def library_cover_upload(
     }
 
 
+@app.post("/api/library/cover/bulk")
+async def library_cover_bulk(
+    paths: str = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Set one uploaded image as the cover of many songs in a single request."""
+    try:
+        wanted = json.loads(paths)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="paths must be a JSON list") from exc
+    if not isinstance(wanted, list) or not wanted or not all(isinstance(p, str) for p in wanted):
+        raise HTTPException(status_code=400, detail="Choose at least one song")
+    if len(wanted) > 2000:
+        raise HTTPException(status_code=400, detail="Too many songs at once (max 2000)")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty image upload")
+    if len(data) > 12 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Cover image too large (max 12MB)")
+    mime = (file.content_type or "image/jpeg").split(";", 1)[0]
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+    elif data[:3] == b"\xff\xd8\xff":
+        mime = "image/jpeg"
+
+    def _run() -> dict[str, Any]:
+        updated = 0
+        errors: list[str] = []
+        for raw in wanted:
+            try:
+                target = _resolve_library_path(raw, must_exist=True)
+                if not target.is_file() or target.suffix.lower() not in AUDIO_EXTENSIONS:
+                    raise ValueError("Not an MP3 file")
+                update_track_metadata(target, cover_bytes=data, cover_mime=mime)
+                updated += 1
+            except Exception as exc:  # noqa: BLE001 - one bad file must not stop the rest
+                detail = exc.detail if isinstance(exc, HTTPException) else exc
+                errors.append(f"{Path(raw).name}: {detail}")
+        return {"ok": not errors, "updated": updated, "errors": errors}
+
+    result = await asyncio.to_thread(_run)
+    if not result["updated"] and result["errors"]:
+        raise HTTPException(status_code=400, detail=result["errors"][0])
+    return result
+
+
 class LibraryReplaceBody(BaseModel):
     path: str
     youtube_url: str = Field(min_length=1)
@@ -2585,6 +2632,7 @@ async def album_search(q: str = "", limit: int = 8) -> dict[str, Any]:
                 "artwork_url": a.artwork_url,
                 "track_count": a.track_count,
                 "various_artists": a.is_various_artists,
+                "source": a.source,
             }
             for a in found
         ],
@@ -2643,6 +2691,7 @@ async def album_find_playlist(body: FindPlaylistRequest) -> dict[str, Any]:
             "artwork_url": album.artwork_url,
             "track_count": album.track_count or len(album.tracks),
             "various_artists": album.is_various_artists,
+            "source": album.source,
         },
         "results": results,
     }

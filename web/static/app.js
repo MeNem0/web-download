@@ -142,6 +142,8 @@
   });
 
   const VARIOUS_ARTISTS = "Various Artists";
+  // Which album catalogue answered, shown beside each search result.
+  const CATALOGUE_LABELS = { itunes: "Apple", deezer: "Deezer", musicbrainz: "MusicBrainz", spotify: "Spotify" };
 
   // Auto-matched values keep refreshing as you pick a different album, but
   // stop the moment you type your own album artist.
@@ -341,6 +343,7 @@
       const bits = [hit.artist, hit.year, kindLabel];
       if (hit.track_count) bits.push(`${hit.track_count} tracks`);
       if (hit.various_artists) bits.push("Various artists");
+      if (hit.source) bits.push(CATALOGUE_LABELS[hit.source] || hit.source);
       const art = String(hit.artwork_url || "").replaceAll('"', "&quot;");
       btn.innerHTML = `
         <span class="suggest-art">${
@@ -458,6 +461,7 @@
               artwork_url: r.artwork_url || "",
               track_count: r.track_count || 0,
               various_artists: !!r.various_artists,
+              source: r.source || "",
               isAlbum: true,
             }))
           : [];
@@ -1657,6 +1661,7 @@
         btn.className = "cover-hit";
         const bits = [hit.artist, hit.year && String(hit.year)].filter(Boolean);
         if (hit.track_count) bits.push(`${hit.track_count} tracks`);
+        if (hit.source) bits.push(CATALOGUE_LABELS[hit.source] || hit.source);
         const art = String(hit.artwork_url || "").replaceAll('"', "&quot;");
         btn.innerHTML = `
           <img class="cover-hit-art" alt="" loading="lazy" src="${art}" />
@@ -1664,6 +1669,9 @@
             <span class="cover-hit-title">${escapeHtml(hit.name)}</span>
             <span class="cover-hit-meta">${escapeHtml(bits.join(" · "))}</span>
           </span>`;
+        btn.querySelector("img")?.addEventListener("error", (e) => {
+          e.target.style.visibility = "hidden";
+        });
         btn.addEventListener("click", async () => {
           list.classList.add("hidden");
           await loadReview({ collectionId: hit.id });
